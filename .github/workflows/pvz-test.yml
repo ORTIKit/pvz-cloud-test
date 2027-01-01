@@ -12,10 +12,12 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
       - name: Assemble APK from chunks and verify
         run: |
           set -euo pipefail
-          cat chunks/part_* > /tmp/pvz_cand20.apk
+          cat apk_chunks/part_*.bin > /tmp/pvz_cand20.apk
           ls -lh /tmp/pvz_cand20.apk
           echo "80f7e1188220d5fff55f9dc519388fb7d2310f006380421716447ac2dbf99347  /tmp/pvz_cand20.apk" | shasum -a 256 -c -
 

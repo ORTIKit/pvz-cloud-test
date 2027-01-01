@@ -5,13 +5,19 @@ on:
       run_seconds:
         description: "Seconds to observe after launch"
         default: "90"
+      so_asset_url:
+        description: "Optional URL of patched libSrc.so asset on cand20-base release (leave empty to use base)"
+        default: ""
+      dex_asset_url:
+        description: "Optional URL of classes.dex asset on cand20-base release"
+        default: ""
 
 jobs:
   run:
     runs-on: macos-14
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
-      - name: Download base APK parts and assemble
+      - name: Download base APK and optional patches
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -19,11 +25,20 @@ jobs:
           mkdir -p /tmp/apkparts
           cd /tmp/apkparts
           gh release download cand20-base -R "${{ github.repository }}" -p 'cand20.part0*' --clobber
-          ls -lh
-          cat cand20.part00 cand20.part01 > /tmp/pvz_cand20.apk
-          echo "80f7e1188220d5fff55f9dc519388fb7d2310f006380421716447ac2dbf99347  /tmp/pvz_cand20.apk" | shasum -a 256 -c -
+          cat cand20.part00 cand20.part01 > /tmp/base.apk
+          echo "80f7e1188220d5fff55f9dc519388fb7d2310f006380421716447ac2dbf99347  /tmp/base.apk" | shasum -a 256 -c -
 
-      - name: Setup Android SDK and arm64 system image
+          # 可选补丁下载
+          if [ -n "${{ inputs.so_asset_url }}" ]; then
+            curl -sSL -H "Authorization: token $GH_TOKEN" -H "Accept: application/octet-stream" -L "${{ inputs.so_asset_url }}" -o /tmp/patch_libSrc.so
+            ls -lh /tmp/patch_libSrc.so
+          fi
+          if [ -n "${{ inputs.dex_asset_url }}" ]; then
+            curl -sSL -H "Authorization: token $GH_TOKEN" -H "Accept: application/octet-stream" -L "${{ inputs.dex_asset_url }}" -o /tmp/patch_classes.dex
+            ls -lh /tmp/patch_classes.dex
+          fi
+
+      - name: Setup Android SDK build-tools and arm64 system image
         run: |
           set -euo pipefail
           export ANDROID_HOME=/opt/android-sdk
@@ -31,51 +46,88 @@ jobs:
           curl -sSL -o /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-mac-11076708_latest.zip
           unzip -q /tmp/cmdtools.zip -d $ANDROID_HOME/cmdline-tools
           mv $ANDROID_HOME/cmdline-tools/cmdline-tools $ANDROID_HOME/cmdline-tools/latest
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
-          # 安装 platform-tools、platforms;android-33 和 arm64 镜像
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platform-tools" "emulator" "platforms;android-33" "system-images;android-33;google_apis;arm64-v8a" > /tmp/sdk_install.log 2>&1 || (tail -50 /tmp/sdk_install.log; exit 1)
-          tail -10 /tmp/sdk_install.log
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platform-tools" "emulator" "build-tools;33.0.2" "platforms;android-33" "system-images;android-33;google_apis;arm64-v8a" > /tmp/sdk_install.log 2>&1 || (tail -50 /tmp/sdk_install.log; exit 1)
+          tail -5 /tmp/sdk_install.log
           echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
-          echo "PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH" >> $GITHUB_ENV
+          echo "PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/build-tools/33.0.2:$PATH" >> $GITHUB_ENV
+
+      - name: Repack APK with patches if provided
+        run: |
+          set -euo pipefail
+          export PATH=/opt/android-sdk/platform-tools:/opt/android-sdk/build-tools/33.0.2:$PATH
+          if [ -f /tmp/patch_libSrc.so ] || [ -f /tmp/patch_classes.dex ]; then
+            python3 - <<'PY'
+          import zipfile, shutil, os
+          src='/tmp/base.apk'; dst='/tmp/repack_raw.apk'
+          so_p='/tmp/patch_libSrc.so' if os.path.exists('/tmp/patch_libSrc.so') else None
+          dex_p='/tmp/patch_classes.dex' if os.path.exists('/tmp/patch_classes.dex') else None
+          new_so=open(so_p,'rb').read() if so_p else None
+          new_dex=open(dex_p,'rb').read() if dex_p else None
+          # 重新对齐生成 zip：使用 zipalign 处理对齐，因此这里普通 zip 写入即可
+          with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst,'w',allowZip64=True) as zout:
+              names=set(zin.namelist())
+              for info in zin.infolist():
+                  fn=info.filename
+                  if fn.startswith('META-INF/') and fn.upper().endswith(('.RSA','.SF','.MF','.EC')):
+                      continue
+                  if fn=='lib/arm64-v8a/libSrc.so' and new_so is not None:
+                      data=new_so
+                  elif fn=='classes.dex' and new_dex is not None:
+                      data=new_dex
+                  else:
+                      data=zin.read(fn)
+                  zi=zipfile.ZipInfo(fn, date_time=info.date_time)
+                  zi.compress_type=info.compress_type
+                  zi.external_attr=info.external_attr
+                  zout.writestr(zi, data)
+          PY
+            zipalign -p -f 4 /tmp/repack_raw.apk /tmp/aligned.apk
+            # 用仓库内 keystore 签名（若未提供则用 debug keystore，但需与 base 同一证书才能 -r 覆盖安装，所以先生成与 base 同 sha 不重要——云端全新安装不需要覆盖旧签名，统一卸载再装）
+            keytool -genkeypair -v -keystore /tmp/test.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass pvzlocal -keypass pvzlocal -dname "CN=Test" > /dev/null 2>&1 || true
+            apksigner sign --ks /tmp/test.keystore --ks-pass pass:pvzlocal --key-pass pass:pvzlocal --out /tmp/pvz_test.apk /tmp/aligned.apk
+          else
+            cp /tmp/base.apk /tmp/pvz_test.apk
+          fi
+          ls -lh /tmp/pvz_test.apk
 
       - name: Start headless arm64 emulator
         run: |
           set -euo pipefail
           export ANDROID_HOME=/opt/android-sdk
           export PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH
-          avdmanager create avd -n pvztest -k "system-images;android-33;google_apis;arm64-v8a" -d "pixel_6" --force --device "pixel_6" || true
-          # 清掉旧进程
+          echo "no" | avdmanager create avd -n pvztest -k "system-images;android-33;google_apis;arm64-v8a" --force
           pkill -9 -f qemu || true
           nohup emulator -avd pvztest -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -accel on -memory 4096 -partition-size 4096 > /tmp/emulator.log 2>&1 &
           echo "Waiting for device..."
           adb wait-for-device
-          for i in $(seq 1 90); do
+          booted=0
+          for i in $(seq 1 100); do
             boot=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n' || true)
-            if [ "$boot" = "1" ]; then echo "Booted after $i polls"; break; fi
+            if [ "$boot" = "1" ]; then echo "Booted after $i polls"; booted=1; break; fi
             sleep 5
           done
+          if [ "$booted" != "1" ]; then tail -50 /tmp/emulator.log; exit 1; fi
           adb shell getprop ro.product.cpu.abi
           adb shell wm size
 
-      - name: Install cand20 and run login test
+      - name: Install and run login test
         run: |
           set -uo pipefail
           export PATH=/opt/android-sdk/platform-tools:$PATH
-          # 关闭 fdsan 以排除二次报错干扰观察（但我们的 PVZSKIP 会记录原始信号）
+          adb uninstall com.popcap.pvz2cthdbk || true
           adb shell setprop debug.fdsan off || true
           adb logcat -c || true
-          adb install -r /tmp/pvz_cand20.apk 2>&1 | tail -5
+          adb install -r -i com.android.vending /tmp/pvz_test.apk 2>&1 | tail -5
           adb forward tcp:18181 tcp:18080
-          # 启动游戏主 Activity
           adb shell am start -n com.popcap.pvz2cthdbk/com.talkweb.twOfflineSdk.activity.PermisionActivity
-          echo "Launched. Collecting logs for ${{ inputs.run_seconds }} seconds..."
+          echo "Launched. Collecting for ${{ inputs.run_seconds }}s..."
           sleep ${{ inputs.run_seconds }}
           mkdir -p /tmp/result
           adb logcat -d > /tmp/result/full_logcat.txt || true
-          adb logcat -b crash -d >> /tmp/result/crash_logcat.txt || true
+          adb logcat -b crash -d > /tmp/result/crash_logcat.txt || true
           adb exec-out screencap -p > /tmp/result/screen.png || true
           adb shell 'pidof com.popcap.pvz2cthdbk; dumpsys activity activities | grep topResumedActivity' > /tmp/result/proc_state.txt 2>&1 || true
-          # 拉网关流量日志
           python3 -c "import urllib.request; open('/tmp/result/gw_logs.json','wb').write(urllib.request.urlopen('http://127.0.0.1:18181/admin/logs',timeout=10).read())" || true
           grep -aE 'PVZSKIP|PVZHOOK|PVZSEGV|123456\\||Native crash|I catch it|FATAL' /tmp/result/full_logcat.txt | tail -200 || true
           echo "=== proc state ==="

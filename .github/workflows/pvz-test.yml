@@ -1,0 +1,90 @@
+name: pvz-test
+on:
+  workflow_dispatch:
+    inputs:
+      run_seconds:
+        description: "Seconds to observe after launch"
+        default: "90"
+
+jobs:
+  run:
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - name: Download base APK parts and assemble
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/apkparts
+          cd /tmp/apkparts
+          gh release download cand20-base -R "${{ github.repository }}" -p 'cand20.part0*' --clobber
+          ls -lh
+          cat cand20.part00 cand20.part01 > /tmp/pvz_cand20.apk
+          echo "80f7e1188220d5fff55f9dc519388fb7d2310f006380421716447ac2dbf99347  /tmp/pvz_cand20.apk" | shasum -a 256 -c -
+
+      - name: Setup Android SDK and arm64 system image
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME=/opt/android-sdk
+          mkdir -p $ANDROID_HOME/cmdline-tools
+          curl -sSL -o /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-mac-11076708_latest.zip
+          unzip -q /tmp/cmdtools.zip -d $ANDROID_HOME/cmdline-tools
+          mv $ANDROID_HOME/cmdline-tools/cmdline-tools $ANDROID_HOME/cmdline-tools/latest
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+          # 安装 platform-tools、platforms;android-33 和 arm64 镜像
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platform-tools" "emulator" "platforms;android-33" "system-images;android-33;google_apis;arm64-v8a" > /tmp/sdk_install.log 2>&1 || (tail -50 /tmp/sdk_install.log; exit 1)
+          tail -10 /tmp/sdk_install.log
+          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
+          echo "PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH" >> $GITHUB_ENV
+
+      - name: Start headless arm64 emulator
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME=/opt/android-sdk
+          export PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH
+          avdmanager create avd -n pvztest -k "system-images;android-33;google_apis;arm64-v8a" -d "pixel_6" --force --device "pixel_6" || true
+          # 清掉旧进程
+          pkill -9 -f qemu || true
+          nohup emulator -avd pvztest -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -accel on -memory 4096 -partition-size 4096 > /tmp/emulator.log 2>&1 &
+          echo "Waiting for device..."
+          adb wait-for-device
+          for i in $(seq 1 90); do
+            boot=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n' || true)
+            if [ "$boot" = "1" ]; then echo "Booted after $i polls"; break; fi
+            sleep 5
+          done
+          adb shell getprop ro.product.cpu.abi
+          adb shell wm size
+
+      - name: Install cand20 and run login test
+        run: |
+          set -uo pipefail
+          export PATH=/opt/android-sdk/platform-tools:$PATH
+          # 关闭 fdsan 以排除二次报错干扰观察（但我们的 PVZSKIP 会记录原始信号）
+          adb shell setprop debug.fdsan off || true
+          adb logcat -c || true
+          adb install -r /tmp/pvz_cand20.apk 2>&1 | tail -5
+          adb forward tcp:18181 tcp:18080
+          # 启动游戏主 Activity
+          adb shell am start -n com.popcap.pvz2cthdbk/com.talkweb.twOfflineSdk.activity.PermisionActivity
+          echo "Launched. Collecting logs for ${{ inputs.run_seconds }} seconds..."
+          sleep ${{ inputs.run_seconds }}
+          mkdir -p /tmp/result
+          adb logcat -d > /tmp/result/full_logcat.txt || true
+          adb logcat -b crash -d >> /tmp/result/crash_logcat.txt || true
+          adb exec-out screencap -p > /tmp/result/screen.png || true
+          adb shell 'pidof com.popcap.pvz2cthdbk; dumpsys activity activities | grep topResumedActivity' > /tmp/result/proc_state.txt 2>&1 || true
+          # 拉网关流量日志
+          python3 -c "import urllib.request; open('/tmp/result/gw_logs.json','wb').write(urllib.request.urlopen('http://127.0.0.1:18181/admin/logs',timeout=10).read())" || true
+          grep -aE 'PVZSKIP|PVZHOOK|PVZSEGV|123456\\||Native crash|I catch it|FATAL' /tmp/result/full_logcat.txt | tail -200 || true
+          echo "=== proc state ==="
+          cat /tmp/result/proc_state.txt
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pvz-test-result
+          path: /tmp/result
+          retention-days: 3

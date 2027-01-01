@@ -5,40 +5,21 @@ on:
       run_seconds:
         description: "Seconds to observe after launch"
         default: "90"
-      so_asset_url:
-        description: "Optional URL of patched libSrc.so asset on cand20-base release (leave empty to use base)"
-        default: ""
-      dex_asset_url:
-        description: "Optional URL of classes.dex asset on cand20-base release"
-        default: ""
 
 jobs:
   run:
     runs-on: macos-14
     timeout-minutes: 45
     steps:
-      - name: Download base APK and optional patches
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: actions/checkout@v4
+      - name: Assemble APK from chunks and verify
         run: |
           set -euo pipefail
-          mkdir -p /tmp/apkparts
-          cd /tmp/apkparts
-          gh release download cand20-base -R "${{ github.repository }}" -p 'cand20.part0*' --clobber
-          cat cand20.part00 cand20.part01 > /tmp/base.apk
-          echo "80f7e1188220d5fff55f9dc519388fb7d2310f006380421716447ac2dbf99347  /tmp/base.apk" | shasum -a 256 -c -
+          cat chunks/part_* > /tmp/pvz_cand20.apk
+          ls -lh /tmp/pvz_cand20.apk
+          echo "80f7e1188220d5fff55f9dc519388fb7d2310f006380421716447ac2dbf99347  /tmp/pvz_cand20.apk" | shasum -a 256 -c -
 
-          # 可选补丁下载
-          if [ -n "${{ inputs.so_asset_url }}" ]; then
-            curl -sSL -H "Authorization: token $GH_TOKEN" -H "Accept: application/octet-stream" -L "${{ inputs.so_asset_url }}" -o /tmp/patch_libSrc.so
-            ls -lh /tmp/patch_libSrc.so
-          fi
-          if [ -n "${{ inputs.dex_asset_url }}" ]; then
-            curl -sSL -H "Authorization: token $GH_TOKEN" -H "Accept: application/octet-stream" -L "${{ inputs.dex_asset_url }}" -o /tmp/patch_classes.dex
-            ls -lh /tmp/patch_classes.dex
-          fi
-
-      - name: Setup Android SDK build-tools and arm64 system image
+      - name: Setup Android SDK and arm64 system image
         run: |
           set -euo pipefail
           export ANDROID_HOME=/opt/android-sdk
@@ -47,49 +28,10 @@ jobs:
           unzip -q /tmp/cmdtools.zip -d $ANDROID_HOME/cmdline-tools
           mv $ANDROID_HOME/cmdline-tools/cmdline-tools $ANDROID_HOME/cmdline-tools/latest
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platform-tools" "emulator" "build-tools;33.0.2" "platforms;android-33" "system-images;android-33;google_apis;arm64-v8a" > /tmp/sdk_install.log 2>&1 || (tail -50 /tmp/sdk_install.log; exit 1)
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platform-tools" "emulator" "platforms;android-33" "system-images;android-33;google_apis;arm64-v8a" > /tmp/sdk_install.log 2>&1 || (tail -50 /tmp/sdk_install.log; exit 1)
           tail -5 /tmp/sdk_install.log
           echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
-          echo "PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/build-tools/33.0.2:$PATH" >> $GITHUB_ENV
-
-      - name: Repack APK with patches if provided
-        run: |
-          set -euo pipefail
-          export PATH=/opt/android-sdk/platform-tools:/opt/android-sdk/build-tools/33.0.2:$PATH
-          if [ -f /tmp/patch_libSrc.so ] || [ -f /tmp/patch_classes.dex ]; then
-            python3 - <<'PY'
-          import zipfile, shutil, os
-          src='/tmp/base.apk'; dst='/tmp/repack_raw.apk'
-          so_p='/tmp/patch_libSrc.so' if os.path.exists('/tmp/patch_libSrc.so') else None
-          dex_p='/tmp/patch_classes.dex' if os.path.exists('/tmp/patch_classes.dex') else None
-          new_so=open(so_p,'rb').read() if so_p else None
-          new_dex=open(dex_p,'rb').read() if dex_p else None
-          # 重新对齐生成 zip：使用 zipalign 处理对齐，因此这里普通 zip 写入即可
-          with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst,'w',allowZip64=True) as zout:
-              names=set(zin.namelist())
-              for info in zin.infolist():
-                  fn=info.filename
-                  if fn.startswith('META-INF/') and fn.upper().endswith(('.RSA','.SF','.MF','.EC')):
-                      continue
-                  if fn=='lib/arm64-v8a/libSrc.so' and new_so is not None:
-                      data=new_so
-                  elif fn=='classes.dex' and new_dex is not None:
-                      data=new_dex
-                  else:
-                      data=zin.read(fn)
-                  zi=zipfile.ZipInfo(fn, date_time=info.date_time)
-                  zi.compress_type=info.compress_type
-                  zi.external_attr=info.external_attr
-                  zout.writestr(zi, data)
-          PY
-            zipalign -p -f 4 /tmp/repack_raw.apk /tmp/aligned.apk
-            # 用仓库内 keystore 签名（若未提供则用 debug keystore，但需与 base 同一证书才能 -r 覆盖安装，所以先生成与 base 同 sha 不重要——云端全新安装不需要覆盖旧签名，统一卸载再装）
-            keytool -genkeypair -v -keystore /tmp/test.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass pvzlocal -keypass pvzlocal -dname "CN=Test" > /dev/null 2>&1 || true
-            apksigner sign --ks /tmp/test.keystore --ks-pass pass:pvzlocal --key-pass pass:pvzlocal --out /tmp/pvz_test.apk /tmp/aligned.apk
-          else
-            cp /tmp/base.apk /tmp/pvz_test.apk
-          fi
-          ls -lh /tmp/pvz_test.apk
+          echo "PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH" >> $GITHUB_ENV
 
       - name: Start headless arm64 emulator
         run: |
@@ -115,10 +57,9 @@ jobs:
         run: |
           set -uo pipefail
           export PATH=/opt/android-sdk/platform-tools:$PATH
-          adb uninstall com.popcap.pvz2cthdbk || true
           adb shell setprop debug.fdsan off || true
           adb logcat -c || true
-          adb install -r -i com.android.vending /tmp/pvz_test.apk 2>&1 | tail -5
+          adb install -r /tmp/pvz_cand20.apk 2>&1 | tail -5
           adb forward tcp:18181 tcp:18080
           adb shell am start -n com.popcap.pvz2cthdbk/com.talkweb.twOfflineSdk.activity.PermisionActivity
           echo "Launched. Collecting for ${{ inputs.run_seconds }}s..."

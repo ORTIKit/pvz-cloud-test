@@ -3,25 +3,24 @@ on:
   workflow_dispatch:
     inputs:
       run_seconds:
-        description: "Seconds to observe after launch"
-        default: "90"
+        description: Seconds to observe
+        default: '90'
 
 jobs:
   run:
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
-      - name: Assemble APK from chunks and verify
+      - name: Assemble APK
         run: |
           set -euo pipefail
           cat apk_chunks/part_*.bin > /tmp/pvz_cand20.apk
-          ls -lh /tmp/pvz_cand20.apk
           echo "80f7e1188220d5fff55f9dc519388fb7d2310f006380421716447ac2dbf99347  /tmp/pvz_cand20.apk" | shasum -a 256 -c -
 
-      - name: Setup Android SDK and arm64 system image
+      - name: Setup SDK
         run: |
           set -euo pipefail
           export ANDROID_HOME=$HOME/android-sdk
@@ -30,24 +29,21 @@ jobs:
           unzip -q /tmp/cmdtools.zip -d $ANDROID_HOME/cmdline-tools
           mv $ANDROID_HOME/cmdline-tools/cmdline-tools $ANDROID_HOME/cmdline-tools/latest
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platform-tools" "emulator" "platforms;android-33" "system-images;android-33;google_apis;arm64-v8a" > /tmp/sdk_install.log 2>&1 || (tail -50 /tmp/sdk_install.log; exit 1)
-          tail -5 /tmp/sdk_install.log
-          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
-          echo "PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH" >> $GITHUB_ENV
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager platform-tools emulator platforms;android-33 'system-images;android-33;google_apis;arm64-v8a' > /tmp/sdk_install.log 2>&1 || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager 'platform-tools' 'emulator' 'platforms;android-33' 'system-images;android-33;google_apis;arm64-v8a' > /tmp/sdk_install2.log 2>&1 || (tail -50 /tmp/sdk_install2.log; exit 1)
+          tail -5 /tmp/sdk_install2.log
 
-      - name: Start headless arm64 emulator
+      - name: Boot emulator
         run: |
-          set -uo pipefail
           export ANDROID_HOME=$HOME/android-sdk
           export PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH
           echo no | $ANDROID_HOME/cmdline-tools/latest/bin/avdmanager create avd -n pvztest -k 'system-images;android-33;google_apis;arm64-v8a' --force || true
           emulator -accel-check > /tmp/accel_check.txt 2>&1 || true
           cat /tmp/accel_check.txt
-          rm -f ~/.android/avd/pvztest.avd/*.lock || true
           ( emulator -avd pvztest -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -accel on -memory 4096 -partition-size 4096 > /tmp/emulator.log 2>&1 & echo $! > /tmp/emu.pid )
           sleep 25
           if ! kill -0 $(cat /tmp/emu.pid) 2>/dev/null; then
-            echo '=== try1 emulator exited, see log, retry with guest gpu ==='
+            echo 'try1 failed, see log, retry guest gpu'
             cat /tmp/emulator.log
             ( emulator -avd pvztest -no-window -no-audio -no-boot-anim -no-snapshot -gpu guest -accel on -memory 4096 -partition-size 4096 > /tmp/emulator.log 2>&1 & echo $! > /tmp/emu.pid )
             sleep 15
@@ -55,18 +51,18 @@ jobs:
           ps aux | grep -i '[q]emu' || true
           booted=0
           for i in $(seq 1 60); do
-            boot=$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '
-' || true)
-            echo "poll $i boot=$boot"
-            if [ "$boot" = "1" ]; then booted=1; break; fi
-            if ! kill -0 $(cat /tmp/emu.pid) 2>/dev/null; then echo 'emulator process DIED during boot'; break; fi
+            boot=$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null || true)
+            boot_clean=$(echo "$boot" | tr -cd '0-9')
+            echo "poll $i boot=$boot_clean"
+            if [ "$boot_clean" = "1" ]; then booted=1; break; fi
+            if ! kill -0 $(cat /tmp/emu.pid) 2>/dev/null; then echo 'emulator process died'; break; fi
             sleep 5
           done
           echo "BOOTED=$booted"
           tail -n 80 /tmp/emulator.log || true
-      - name: Install and run login test
+
+      - name: Install and run
         run: |
-          set -uo pipefail
           export ANDROID_HOME=$HOME/android-sdk
           export PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH
           mkdir -p /tmp/result
@@ -74,21 +70,20 @@ jobs:
           cp /tmp/accel_check.txt /tmp/result/accel_check.txt || true
           cat ~/.android/avd/pvztest.avd/config.ini > /tmp/result/avd_config.txt || true
           adb devices -l
-          boot=$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '
-' || true)
-          echo "before install boot=$boot"
-          if [ "$boot" = "1" ]; then
+          boot=$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null || true)
+          boot_clean=$(echo "$boot" | tr -cd '0-9')
+          echo "boot=$boot_clean"
+          if [ "$boot_clean" = "1" ]; then
             adb shell setprop debug.fdsan off || true
-            adb install -r /tmp/pvz_cand20.apk 2>&1 | tail -20
+            adb install -r /tmp/pvz_cand20.apk 2>&1 | tail -20 || true
             adb forward tcp:18181 tcp:18080 || true
             adb logcat -c || true
             adb shell am start -n com.popcap.pvz2cthdbk/com.talkweb.twOfflineSdk.activity.PermisionActivity || true
-            echo "Launched. Collecting for ${{ inputs.run_seconds }}s..."
             sleep ${{ inputs.run_seconds }}
-            PID=$(adb shell pidof com.popcap.pvz2cthdbk 2>/dev/null | tr -d '
-' || true)
-            echo "PID=$PID"
-            adb shell "cat /proc/$PID/maps 2>/dev/null" | grep -i libSrc > /tmp/result/libsrc_maps.txt || true
+            PID=$(adb shell pidof com.popcap.pvz2cthdbk 2>/dev/null || true)
+            PID_CLEAN=$(echo "$PID" | tr -cd '0-9')
+            echo "PID=$PID_CLEAN"
+            adb shell "cat /proc/$PID_CLEAN/maps 2>/dev/null" | grep -i libSrc > /tmp/result/libsrc_maps.txt || true
             adb shell screencap -p /sdcard/pvz_screen.png || true
             adb pull /sdcard/pvz_screen.png /tmp/result/screen.png || true
             curl -s --max-time 10 http://127.0.0.1:18181/admin/logs?n=50 > /tmp/result/gw_logs.json || true
@@ -103,4 +98,4 @@ jobs:
         with:
           name: pvz-test-result
           path: /tmp/result
-          retention-days: 3
+          if-no-files-found: warn

@@ -24,7 +24,7 @@ jobs:
       - name: Setup Android SDK and arm64 system image
         run: |
           set -euo pipefail
-          export ANDROID_HOME=/opt/android-sdk
+          export ANDROID_HOME=$HOME/android-sdk
           mkdir -p $ANDROID_HOME/cmdline-tools
           curl -sSL -o /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-mac-11076708_latest.zip
           unzip -q /tmp/cmdtools.zip -d $ANDROID_HOME/cmdline-tools
@@ -38,11 +38,11 @@ jobs:
       - name: Start headless arm64 emulator
         run: |
           set -euo pipefail
-          export ANDROID_HOME=/opt/android-sdk
+          export ANDROID_HOME=$HOME/android-sdk
           export PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH
           echo "no" | avdmanager create avd -n pvztest -k "system-images;android-33;google_apis;arm64-v8a" --force
           pkill -9 -f qemu || true
-          nohup emulator -avd pvztest -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -accel on -memory 4096 -partition-size 4096 > /tmp/emulator.log 2>&1 &
+          nohup emulator -avd pvztest -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -accel on -memory 4096 -partition-size 4096 > /tmp/emulator.log 2>&1 &
           echo "Waiting for device..."
           adb wait-for-device
           booted=0
@@ -58,7 +58,7 @@ jobs:
       - name: Install and run login test
         run: |
           set -uo pipefail
-          export PATH=/opt/android-sdk/platform-tools:$PATH
+          export PATH=$HOME/android-sdk/platform-tools:$PATH
           adb shell setprop debug.fdsan off || true
           adb logcat -c || true
           adb install -r /tmp/pvz_cand20.apk 2>&1 | tail -5

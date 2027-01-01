@@ -33,16 +33,20 @@ jobs:
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platform-tools" "emulator" "platforms;android-33" "system-images;android-33;google_apis;arm64-v8a" > /tmp/sdk_install.log 2>&1 || (tail -50 /tmp/sdk_install.log; exit 1)
           tail -5 /tmp/sdk_install.log
           echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
-          echo "PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH" >> $GITHUB_ENV
+          echo "PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH" >> $GITHUB_ENV
 
       - name: Start headless arm64 emulator
         run: |
           set -euo pipefail
           export ANDROID_HOME=$HOME/android-sdk
-          export PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH
-          echo "no" | avdmanager create avd -n pvztest -k "system-images;android-33;google_apis;arm64-v8a" --force
+          export PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH
+          echo "no" | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n pvztest -k "system-images;android-33;google_apis;arm64-v8a" --force
           pkill -9 -f qemu || true
-          nohup emulator -avd pvztest -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -accel on -memory 4096 -partition-size 4096 > /tmp/emulator.log 2>&1 &
+          nohup emulator -avd pvztest -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader -accel on -memory 4096 -partition-size 4096 > /tmp/emulator.log 2>&1 &
+          echo $! > /tmp/emu.pid
+          sleep 20
+          if ! kill -0 $(cat /tmp/emu.pid) 2>/dev/null; then echo "emu try1 exited, retry software gpu"; cat /tmp/emulator.log; nohup emulator -avd pvztest -no-window -no-audio -no-boot-anim -no-snapshot -gpu guest -accel on -memory 4096 -partition-size 4096 > /tmp/emulator.log 2>&1 & echo $! > /tmp/emu.pid; fi
+          cp /tmp/emulator.log /tmp/emu_boot_start.log
           echo "Waiting for device..."
           adb wait-for-device
           booted=0
@@ -67,6 +71,8 @@ jobs:
           echo "Launched. Collecting for ${{ inputs.run_seconds }}s..."
           sleep ${{ inputs.run_seconds }}
           mkdir -p /tmp/result
+          cp /tmp/emulator.log /tmp/result/emulator_tail.log || true
+          cat ~/.android/avd/pvztest.avd/config.ini > /tmp/result/avd_config.txt || true
           adb logcat -d > /tmp/result/full_logcat.txt || true
           adb logcat -b crash -d > /tmp/result/crash_logcat.txt || true
           adb shell "cat /proc/$(pidof com.popcap.pvz2cthdbk)/maps" | grep -i libSrc > /tmp/result/libsrc_maps.txt || true

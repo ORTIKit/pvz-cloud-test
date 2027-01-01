@@ -8,7 +8,7 @@ on:
 
 jobs:
   run:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -69,6 +69,7 @@ jobs:
           mkdir -p /tmp/result
           adb logcat -d > /tmp/result/full_logcat.txt || true
           adb logcat -b crash -d > /tmp/result/crash_logcat.txt || true
+          adb shell "cat /proc/$(pidof com.popcap.pvz2cthdbk)/maps" | grep -i libSrc > /tmp/result/libsrc_maps.txt || true
           adb exec-out screencap -p > /tmp/result/screen.png || true
           adb shell 'pidof com.popcap.pvz2cthdbk; dumpsys activity activities | grep topResumedActivity' > /tmp/result/proc_state.txt 2>&1 || true
           python3 -c "import urllib.request; open('/tmp/result/gw_logs.json','wb').write(urllib.request.urlopen('http://127.0.0.1:18181/admin/logs',timeout=10).read())" || true

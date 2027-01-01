@@ -1,101 +1,38 @@
-name: pvz-test-26
-on:
+name: pvz-cloud
+jobs:
+  run:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 1
+    - name: Assemble APK
+      run: 'set -euo pipefail
+
+        cat apk_chunks/part_*.bin > /tmp/pvz_cand20.apk
+
+        echo "80f7e1188220d5fff55f9dc519388fb7d2310f006380421716447ac2dbf99347  /tmp/pvz_cand20.apk" | shasum -a 256 -c -
+
+        '
+    - name: Setup SDK
+      run: "set -euo pipefail\nexport ANDROID_HOME=$HOME/android-sdk\nmkdir -p $ANDROID_HOME/cmdline-tools\ncurl -sSL -o /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-mac-11076708_latest.zip\nunzip -q -o /tmp/cmdtools.zip -d $ANDROID_HOME/cmdline-tools\nif [ -d $ANDROID_HOME/cmdline-tools/cmdline-tools ]; then\n  rm -rf $ANDROID_HOME/cmdline-tools/latest\n  mv $ANDROID_HOME/cmdline-tools/cmdline-tools $ANDROID_HOME/cmdline-tools/latest\nfi\nyes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true\n$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager 'platform-tools' 'emulator' 'platforms;android-33' 'system-images;android-33;google_apis;arm64-v8a' > /tmp/sdk_install.log 2>&1 || { echo '=== SDK INSTALL FAILED ==='; tail -80 /tmp/sdk_install.log; exit 1; }\ntail -5 /tmp/sdk_install.log\nls -la $ANDROID_HOME/cmdline-tools/latest/bin/avdmanager\n"
+    - name: Boot emulator
+      run: "export ANDROID_HOME=$HOME/android-sdk\nexport PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH\necho no | $ANDROID_HOME/cmdline-tools/latest/bin/avdmanager create avd -n pvztest -k 'system-images;android-33;google_apis;arm64-v8a' --force || true\nemulator -accel-check > /tmp/accel_check.txt 2>&1 || true\ncat /tmp/accel_check.txt\n( emulator -avd pvztest -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -accel on -memory 4096 -partition-size 4096 > /tmp/emulator.log 2>&1 & echo $! > /tmp/emu.pid )\nsleep 25\nif ! kill -0 $(cat /tmp/emu.pid) 2>/dev/null; then\n  echo 'try1 exited:'; cat /tmp/emulator.log\n  ( emulator -avd pvztest -no-window -no-audio -no-boot-anim -no-snapshot -gpu guest -accel on -memory 4096 -partition-size 4096 > /tmp/emulator.log 2>&1 & echo $! > /tmp/emu.pid )\n  sleep 15\nfi\nps aux | grep -i '[q]emu' || true\nbooted=0\nfor i in $(seq 1 60); do\n  boot=$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null || true)\n  boot_clean=$(echo \"$boot\" | tr -cd '0-9')\n  echo \"poll $i boot=$boot_clean\"\n  if [ \"$boot_clean\" = \"1\" ]; then booted=1; break; fi\n  if\
+        \ ! kill -0 $(cat /tmp/emu.pid) 2>/dev/null; then echo 'emulator process died'; break; fi\n  sleep 5\ndone\necho \"BOOTED=$booted\"\ntail -n 80 /tmp/emulator.log || true\n"
+    - name: Install and run
+      run: "export ANDROID_HOME=$HOME/android-sdk\nexport PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH\nmkdir -p /tmp/result\ncp /tmp/emulator.log /tmp/result/emulator.log || true\ncp /tmp/accel_check.txt /tmp/result/accel_check.txt || true\ncat ~/.android/avd/pvztest.avd/config.ini > /tmp/result/avd_config.txt || true\nadb devices -l\nboot=$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null || true)\nboot_clean=$(echo \"$boot\" | tr -cd '0-9')\necho \"boot=$boot_clean\"\nif [ \"$boot_clean\" = \"1\" ]; then\n  adb shell setprop debug.fdsan off || true\n  adb install -r /tmp/pvz_cand20.apk 2>&1 | tail -20 || true\n  adb forward tcp:18181 tcp:18080 || true\n  adb logcat -c || true\n  adb shell am start -n com.popcap.pvz2cthdbk/com.talkweb.twOfflineSdk.activity.PermisionActivity || true\n  sleep ${{ inputs.run_seconds }}\n  PID=$(adb shell pidof com.popcap.pvz2cthdbk 2>/dev/null || true)\n  PID_CLEAN=$(echo \"$PID\" | tr -cd '0-9')\n  echo \"PID=$PID_CLEAN\"\n  adb shell \"cat /proc/$PID_CLEAN/maps 2>/dev/null\" | grep -i libSrc > /tmp/result/libsrc_maps.txt || true\n  adb shell screencap -p /sdcard/pvz_screen.png || true\n  adb pull /sdcard/pvz_screen.png\
+        \ /tmp/result/screen.png || true\n  curl -s --max-time 10 http://127.0.0.1:18181/admin/logs?n=50 > /tmp/result/gw_logs.json || true\nfi\nadb logcat -d -v time > /tmp/result/full_logcat.txt 2>&1 || true\nadb logcat -b crash -d -v time > /tmp/result/crash_logcat.txt 2>&1 || true\nls -lh /tmp/result || true\n"
+    - name: Upload results
+      if: ${{ always() }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: pvz-result-15
+        path: /tmp/result
+        if-no-files-found: warn
+'on':
   workflow_dispatch:
     inputs:
       run_seconds:
-        description: Seconds to observe
+        description: Seconds
         default: '90'
-
-jobs:
-  run:
-    runs-on: macos-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-      - name: Assemble APK
-        run: |
-          set -euo pipefail
-          cat apk_chunks/part_*.bin > /tmp/pvz_cand20.apk
-          echo "80f7e1188220d5fff55f9dc519388fb7d2310f006380421716447ac2dbf99347  /tmp/pvz_cand20.apk" | shasum -a 256 -c -
-
-      - name: Setup SDK
-        run: |
-          set -euo pipefail
-          export ANDROID_HOME=$HOME/android-sdk
-          mkdir -p $ANDROID_HOME/cmdline-tools
-          curl -sSL -o /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-mac-11076708_latest.zip
-          unzip -q /tmp/cmdtools.zip -d $ANDROID_HOME/cmdline-tools
-          mv $ANDROID_HOME/cmdline-tools/cmdline-tools $ANDROID_HOME/cmdline-tools/latest
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager platform-tools emulator platforms;android-33 'system-images;android-33;google_apis;arm64-v8a' > /tmp/sdk_install.log 2>&1 || true
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager 'platform-tools' 'emulator' 'platforms;android-33' 'system-images;android-33;google_apis;arm64-v8a' > /tmp/sdk_install2.log 2>&1 || (tail -50 /tmp/sdk_install2.log; exit 1)
-          tail -5 /tmp/sdk_install2.log
-
-      - name: Boot emulator
-        run: |
-          export ANDROID_HOME=$HOME/android-sdk
-          export PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH
-          echo no | $ANDROID_HOME/cmdline-tools/latest/bin/avdmanager create avd -n pvztest -k 'system-images;android-33;google_apis;arm64-v8a' --force || true
-          emulator -accel-check > /tmp/accel_check.txt 2>&1 || true
-          cat /tmp/accel_check.txt
-          ( emulator -avd pvztest -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -accel on -memory 4096 -partition-size 4096 > /tmp/emulator.log 2>&1 & echo $! > /tmp/emu.pid )
-          sleep 25
-          if ! kill -0 $(cat /tmp/emu.pid) 2>/dev/null; then
-            echo 'try1 failed, see log, retry guest gpu'
-            cat /tmp/emulator.log
-            ( emulator -avd pvztest -no-window -no-audio -no-boot-anim -no-snapshot -gpu guest -accel on -memory 4096 -partition-size 4096 > /tmp/emulator.log 2>&1 & echo $! > /tmp/emu.pid )
-            sleep 15
-          fi
-          ps aux | grep -i '[q]emu' || true
-          booted=0
-          for i in $(seq 1 60); do
-            boot=$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null || true)
-            boot_clean=$(echo "$boot" | tr -cd '0-9')
-            echo "poll $i boot=$boot_clean"
-            if [ "$boot_clean" = "1" ]; then booted=1; break; fi
-            if ! kill -0 $(cat /tmp/emu.pid) 2>/dev/null; then echo 'emulator process died'; break; fi
-            sleep 5
-          done
-          echo "BOOTED=$booted"
-          tail -n 80 /tmp/emulator.log || true
-
-      - name: Install and run
-        run: |
-          export ANDROID_HOME=$HOME/android-sdk
-          export PATH=$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH
-          mkdir -p /tmp/result
-          cp /tmp/emulator.log /tmp/result/emulator.log || true
-          cp /tmp/accel_check.txt /tmp/result/accel_check.txt || true
-          cat ~/.android/avd/pvztest.avd/config.ini > /tmp/result/avd_config.txt || true
-          adb devices -l
-          boot=$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null || true)
-          boot_clean=$(echo "$boot" | tr -cd '0-9')
-          echo "boot=$boot_clean"
-          if [ "$boot_clean" = "1" ]; then
-            adb shell setprop debug.fdsan off || true
-            adb install -r /tmp/pvz_cand20.apk 2>&1 | tail -20 || true
-            adb forward tcp:18181 tcp:18080 || true
-            adb logcat -c || true
-            adb shell am start -n com.popcap.pvz2cthdbk/com.talkweb.twOfflineSdk.activity.PermisionActivity || true
-            sleep ${{ inputs.run_seconds }}
-            PID=$(adb shell pidof com.popcap.pvz2cthdbk 2>/dev/null || true)
-            PID_CLEAN=$(echo "$PID" | tr -cd '0-9')
-            echo "PID=$PID_CLEAN"
-            adb shell "cat /proc/$PID_CLEAN/maps 2>/dev/null" | grep -i libSrc > /tmp/result/libsrc_maps.txt || true
-            adb shell screencap -p /sdcard/pvz_screen.png || true
-            adb pull /sdcard/pvz_screen.png /tmp/result/screen.png || true
-            curl -s --max-time 10 http://127.0.0.1:18181/admin/logs?n=50 > /tmp/result/gw_logs.json || true
-          fi
-          adb logcat -d -v time > /tmp/result/full_logcat.txt 2>&1 || true
-          adb logcat -b crash -d -v time > /tmp/result/crash_logcat.txt 2>&1 || true
-          ls -lh /tmp/result || true
-
-      - name: Upload results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: pvz-test-result-26
-          path: /tmp/result
-          if-no-files-found: warn
